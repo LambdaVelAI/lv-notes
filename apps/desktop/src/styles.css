@@ -54,6 +54,7 @@ button {
 button:hover:not(:disabled) { background: var(--hover); }
 button:disabled { opacity: 0.35; }
 button.primary { background: var(--accent); border-color: var(--accent); color: white; }
+button.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(0.92); }
 
 /* ---- Welcome ---- */
 .welcome { height: 100%; display: grid; place-items: center; }
@@ -61,6 +62,14 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 .welcome-card h1 { font: 600 28px/1.2 var(--text-font); margin: 0 0 8px; }
 .welcome-card p { color: var(--muted); margin: 0 0 20px; }
 .welcome-actions { display: flex; gap: 8px; justify-content: center; }
+
+.welcome-card .welcome-error { color: var(--accent); margin: 16px 0 0; overflow-wrap: anywhere; user-select: text; }
+.recent { margin-top: 28px; text-align: left; }
+.recent h2 { font: 600 11px var(--ui-font); text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 0 0 6px 8px; }
+.recent ul { list-style: none; margin: 0; padding: 0; }
+.recent button { display: block; width: 100%; text-align: left; border: none; background: transparent; padding: 5px 8px; }
+.recent .name, .recent .path { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent .path { color: var(--muted); font-size: 11px; }
 
 /* ---- Layout ---- */
 .workspace { display: grid; grid-template-columns: 232px 1fr; height: 100%; }
@@ -82,10 +91,12 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
   font-weight: 600;
   font-size: 14px;
   padding: 4px 6px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
+.project-name #project-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-name .chevron { flex: none; color: var(--muted); font-size: 11px; }
 .section-head {
   display: flex;
   align-items: center;
@@ -131,7 +142,10 @@ button.icon { border: none; background: transparent; padding: 0 6px; font-size: 
   border-radius: 8px;
   box-shadow: 0 6px 24px rgb(0 0 0 / 0.14);
 }
-.menu button { border: none; background: transparent; text-align: left; padding: 6px 10px; border-radius: 5px; }
+.menu { max-width: 320px; }
+.menu hr { width: 100%; border: none; border-top: 1px solid var(--line); margin: 4px 0; }
+.menu .menu-heading { padding: 4px 10px 2px; color: var(--muted); font-size: 11px; font-weight: 600; }
+.menu button { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; border: none; background: transparent; text-align: left; padding: 6px 10px; border-radius: 5px; }
 .documents .remove { border: none; background: transparent !important; color: var(--muted); padding: 0 8px; visibility: hidden; }
 .documents li:hover .remove { visibility: visible; }
 

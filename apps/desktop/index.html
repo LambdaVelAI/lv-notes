@@ -14,6 +14,11 @@
           <button id="new-project" class="primary">New project…</button>
           <button id="open-project">Open project…</button>
         </div>
+        <p id="welcome-error" class="welcome-error" role="alert" hidden></p>
+        <div id="recent" class="recent" hidden>
+          <h2>Recent projects</h2>
+          <ul id="recent-projects"></ul>
+        </div>
       </div>
     </section>
 
@@ -21,7 +26,7 @@
       <aside class="sidebar">
         <div class="sidebar-top" data-tauri-drag-region></div>
         <div class="project">
-          <button id="switch-project" class="project-name" title="Open another project"><span id="project-name"></span></button>
+          <button id="project-menu" class="project-name" aria-haspopup="menu"><span id="project-name"></span><span class="chevron" aria-hidden="true">▾</span></button>
         </div>
         <div class="search-box">
           <input id="search" type="search" placeholder="Search" title="Search all notes (⇧⌘F)" spellcheck="false" autocomplete="off" />

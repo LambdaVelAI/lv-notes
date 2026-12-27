@@ -112,3 +112,69 @@ fn the_ui_round_trip() {
     let titles: Vec<&str> = info["documents"].as_array().unwrap().iter().map(|d| d["title"].as_str().unwrap()).collect();
     assert_eq!(titles, ["Hello", "Other"]);
 }
+
+#[test]
+fn switching_and_closing_projects() {
+    let config = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let (app, window) = start(config.path());
+    let recent = |window: &Window| -> Vec<String> {
+        let list = invoke(window, "recent_projects", json!({})).unwrap();
+        list.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_owned()).collect()
+    };
+    assert!(recent(&window).is_empty());
+
+    let (a, b) = (files.path().join("A.lv"), files.path().join("B.lv"));
+    invoke(&window, "create_project", json!({ "path": a, "name": "A" })).unwrap();
+    invoke(&window, "create_document", json!({ "title": "In A" })).unwrap();
+    invoke(&window, "create_project", json!({ "path": b, "name": "B" })).unwrap();
+    assert_eq!(recent(&window), ["B", "A"]);
+
+    // A new project never replaces a file, and failing leaves B open.
+    let err = invoke(&window, "create_project", json!({ "path": a, "name": "A" })).unwrap_err();
+    assert_eq!(err["code"], "STORE");
+    assert!(err["message"].as_str().unwrap().contains("already exists"), "{err}");
+    invoke(&window, "open_project", json!({ "path": files.path().join("missing.lv") })).unwrap_err();
+    assert_eq!(invoke(&window, "project_info", json!({})).unwrap()["name"], "B");
+
+    let info = invoke(&window, "open_project", json!({ "path": a })).unwrap();
+    assert_eq!((info["name"].as_str(), info["documents"][0]["title"].as_str()), (Some("A"), Some("In A")));
+    assert_eq!(recent(&window), ["A", "B"]);
+
+    // Closed stays closed at the next launch, but is still listed.
+    invoke(&window, "close_project", json!({})).unwrap();
+    assert_eq!(invoke(&window, "project_info", json!({})).unwrap_err()["code"], "NO_PROJECT");
+    drop(window);
+    drop(app);
+    let (app, window) = start(config.path());
+    assert_eq!(invoke(&window, "open_last_project", json!({})).unwrap(), Value::Null);
+    assert_eq!(recent(&window), ["A", "B"]);
+
+    // A last project that has gone is reported, and left out of the list.
+    invoke(&window, "open_project", json!({ "path": b })).unwrap();
+    drop(window);
+    drop(app);
+    std::fs::remove_file(&b).unwrap();
+    let (_app, window) = start(config.path());
+    invoke(&window, "open_last_project", json!({})).unwrap_err();
+    assert_eq!(recent(&window), ["A"]);
+}
+
+#[test]
+fn settings_from_before_recent_projects_still_load() {
+    let config = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let path = files.path().join("Old.lv");
+    let (app, window) = start(config.path());
+    invoke(&window, "create_project", json!({ "path": path, "name": "Old" })).unwrap();
+    drop(window);
+    drop(app);
+    let settings = config.path().join("settings.json");
+    let mut old: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("recent_projects");
+    std::fs::write(&settings, old.to_string()).unwrap();
+
+    let (_app, window) = start(config.path());
+    assert_eq!(invoke(&window, "open_last_project", json!({})).unwrap()["name"], "Old");
+    assert_eq!(invoke(&window, "recent_projects", json!({})).unwrap()[0]["name"], "Old");
+}

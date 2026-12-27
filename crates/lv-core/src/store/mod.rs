@@ -56,7 +56,7 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("op body is not valid JSON for this version: {0}")]
     Body(#[from] serde_json::Error),
-    #[error("{0} already exists")]
+    #[error("{0} already exists; open it, or choose another name")]
     AlreadyExists(String),
     #[error("not an lv-notes project file")]
     NotAProject,
@@ -74,6 +74,15 @@ pub enum StoreError {
     UnsupportedBodyFormat { seq: Version, format: i64 },
     #[error("grant {0} has an unknown scope")]
     BadGrantScope(GrantId),
+}
+
+impl StoreError {
+    /// Whether the system refused access to the project file or the files
+    /// SQLite keeps next to it (or, when opening, the file is missing).
+    pub fn is_no_access(&self) -> bool {
+        use rusqlite::ErrorCode::{CannotOpen, PermissionDenied, ReadOnly};
+        matches!(self, StoreError::Sqlite(e) if matches!(e.sqlite_error_code(), Some(CannotOpen | PermissionDenied | ReadOnly)))
+    }
 }
 
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;

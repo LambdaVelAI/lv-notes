@@ -27,6 +27,8 @@ The UI never builds ops. It sends whole documents:
 | Command | Does |
 | --- | --- |
 | `create_project(path, name)`, `open_project(path)`, `open_last_project()` | Opens a `.lv` file, registering the local person as owner and declaring the built-in vocabulary if needed |
+| `close_project()` | Closes the open project; the next launch starts on the welcome screen |
+| `recent_projects()` | Up to ten projects opened before whose files still exist, as `{path, name}`, latest first |
 | `create_document(title)` | Imports a root with one empty paragraph |
 | `load_document(doc)` | Returns `{version, title, myst}`, with `myst` as native MyST (IDs included) |
 | `save_document(doc, base, myst)` | Reconciles the tree into ops (`lv_core::convert::update_document`) and submits one batch |
@@ -50,7 +52,8 @@ Errors reach the UI as `{code, message}`:
 - refusal codes (`UNKNOWN_DOCUMENT`, ...);
 - `INVALID_DOCUMENT`: the tree isn't MyST, or has missing or duplicate IDs;
 - `STALE_BASE`: the document's content changed after `base`. The editor
-  reloads rather than overwriting.
+  reloads rather than overwriting;
+- `NO_ACCESS`: the system won't let the app use the project's folder.
 
 ### Why whole trees
 
@@ -68,6 +71,25 @@ Errors reach the UI as `{code, message}`:
   its loaded MyST, source positions and unmodelled fields included. Only
   edited nodes are rebuilt from the editor model, and only they produce
   ops.
+
+## Projects
+
+One project is open at a time. The menu under the project's name switches to
+a recent project, creates, opens or closes one; File in the menu bar has New
+(⇧⌘N), Open (⌘O) and Close (⇧⌘W). With none open, the welcome screen offers
+the same plus the recent projects.
+
+- The menu bar only emits `menu` with the command's ID. The UI does the work,
+  because it saves the open note first; if that save fails, it stays put.
+- A failure leaves the open project as it was and is shown in the status
+  line or on the welcome screen.
+- Creating a project never replaces a file, even if the save dialog's
+  Replace was chosen: a project is a whole corpus.
+- SQLite keeps `-wal` and `-shm` files next to the project, so macOS asks for
+  access to Documents, Desktop or Downloads even though the user picked the
+  file (the reasons it shows are in `src-tauri/Info.plist`). The call blocks
+  until they answer, so opening runs off the main thread. If access is
+  denied, the UI gets `NO_ACCESS` and a half-made file is removed.
 
 ## Node IDs come from the editor
 
@@ -247,7 +269,6 @@ ops carry; the rendering is only presentation.
   reconciled. That is fine for notes; long drafts may want per-block saves.
 - **Anyone who opens a file becomes an owner** (v1 is single-user), and
   the local identity is a UUID in the app's settings file.
-- **Not checked in a real window yet.** The UI was checked in a browser
-  with the in-memory stand-in, and the commands through the mock IPC. The
-  built app launches cleanly, but nobody has used it end to end in its
-  own window.
+- **Little checked in a real window.** Creating, closing and reopening
+  projects was tried in the built app; the rest was checked in a browser with
+  the in-memory stand-in, and the commands through the mock IPC.
