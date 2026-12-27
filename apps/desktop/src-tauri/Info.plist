@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>lv-notes reads and saves the projects you keep in your Documents folder.</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>lv-notes reads and saves the projects you keep on your Desktop.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>lv-notes reads and saves the projects you keep in your Downloads folder.</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>lv-notes reads and saves the projects you keep on external drives.</string>
+  <key>NSNetworkVolumesUsageDescription</key>
+  <string>lv-notes reads and saves the projects you keep on network drives.</string>
+</dict>
+</plist>

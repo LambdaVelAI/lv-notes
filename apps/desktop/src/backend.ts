@@ -18,6 +18,15 @@ export interface ProjectInfo {
   documents: DocumentSummary[];
 }
 
+/** A project opened before. */
+export interface RecentProject {
+  path: string;
+  name: string;
+}
+
+/** The project commands in the app's menu bar. */
+export type MenuCommand = "new-project" | "open-project" | "close-project";
+
 export interface LoadedDocument {
   doc: string;
   title: string;
@@ -122,7 +131,15 @@ export interface Backend {
   createProject(): Promise<ProjectInfo | null>;
   /** Asks which project to open; null if cancelled. */
   openProject(): Promise<ProjectInfo | null>;
+  /** Reopens the project that was open at the last quit; null if none was. */
   openLastProject(): Promise<ProjectInfo | null>;
+  /** Opens the project at `path`, e.g. a recent one. */
+  openProjectAt(path: string): Promise<ProjectInfo>;
+  closeProject(): Promise<void>;
+  /** Projects opened before that still exist, latest first. */
+  recentProjects(): Promise<RecentProject[]>;
+  /** Asks a yes/no question. */
+  confirm(question: string): Promise<boolean>;
   createDocument(title: string): Promise<{ doc: string; info: ProjectInfo }>;
   loadDocument(doc: string): Promise<LoadedDocument>;
   saveDocument(doc: string, base: number, myst: Myst): Promise<Saved>;
@@ -150,6 +167,8 @@ export interface Backend {
   /** Opens a web address in the system browser. */
   openUrl(url: string): Promise<void>;
   onChange(listener: (change: Change) => void): void;
+  /** Calls `listener` when a project command is chosen in the menu bar. */
+  onMenu?(listener: (command: MenuCommand) => void): void;
   /** Runs `task` (e.g. a final save) before the window closes. */
   beforeClose?(task: () => Promise<void>): void;
   /** A newer published release, or null if this is the latest. Absent where there is no updater. */
@@ -164,6 +183,9 @@ export interface Update {
   /** Downloads and installs it, then restarts the app. */
   install(): Promise<void>;
 }
+
+/** The name a project at `path` gets: its file name without the extension. */
+export const projectName = (path: string): string => path.split(/[\\/]/).pop()!.replace(/\.lv$/i, "");
 
 const FILTERS = [{ name: "lv-notes project", extensions: ["lv"] }];
 
@@ -184,7 +206,7 @@ async function tauriBackend(): Promise<Backend> {
     async createProject() {
       const path = await dialog.save({ title: "New project", defaultPath: "Untitled.lv", filters: FILTERS });
       if (!path) return null;
-      const name = path.split(/[\\/]/).pop()!.replace(/\.lv$/, "");
+      const name = projectName(path);
       return call("create_project", { path, name });
     },
     async openProject() {
@@ -192,6 +214,10 @@ async function tauriBackend(): Promise<Backend> {
       return path ? call("open_project", { path }) : null;
     },
     openLastProject: () => call("open_last_project"),
+    openProjectAt: (path) => call("open_project", { path }),
+    closeProject: () => call("close_project"),
+    recentProjects: () => call("recent_projects"),
+    confirm: (question) => dialog.confirm(question),
     createDocument: (title) => call("create_document", { title }),
     loadDocument: (doc) => call("load_document", { doc }),
     saveDocument: (doc, base, myst) => call("save_document", { doc, base, myst }),
@@ -225,6 +251,9 @@ async function tauriBackend(): Promise<Backend> {
     registry: () => call("registry"),
     onChange(listener) {
       void listen<Change>("project-changed", (event) => listener(event.payload));
+    },
+    onMenu(listener) {
+      void listen<MenuCommand>("menu", (event) => listener(event.payload));
     },
     beforeClose(task) {
       // The window closes once the handler's promise settles.
@@ -265,8 +294,26 @@ function* walk(myst: Myst, block: Myst | null = null): Generator<[Myst, Myst | n
 
 /** Keeps documents as MyST in memory. No ops, no reconcile: UI preview only. */
 export function memoryBackend(seed: { title: string; myst: Myst }[] = []): Backend {
+  type Project = RecentProject & { version: number; docs: Map<string, { title: string; myst: Myst }> };
   let version = 0;
-  const docs = new Map<string, { title: string; myst: Myst }>();
+  let docs: Project["docs"] = new Map();
+  const first: Project = { path: "memory", name: "Preview project", version, docs };
+  /** Every project, latest first, and the open one. */
+  let projects = [first];
+  let current: Project | null = first;
+  let created = 0;
+  const leave = () => {
+    if (current) current.version = version;
+    current = null;
+    docs = new Map();
+  };
+  const enter = (project: Project): ProjectInfo => {
+    leave();
+    current = project;
+    ({ version, docs } = project);
+    projects = [project, ...projects.filter((p) => p !== project)];
+    return info();
+  };
   const listeners: ((c: Change) => void)[] = [];
   const id = () => `doc_${crypto.randomUUID()}`;
   for (const d of seed) {
@@ -276,8 +323,8 @@ export function memoryBackend(seed: { title: string; myst: Myst }[] = []): Backe
     docs.set(id(), copy);
   }
   const info = (): ProjectInfo => ({
-    path: "memory",
-    name: "Preview project",
+    path: current?.path ?? "",
+    name: current?.name ?? "",
     version,
     documents: [...docs].map(([id, d]) => ({ id, kind: "note", title: d.title })),
   });
@@ -306,9 +353,24 @@ export function memoryBackend(seed: { title: string; myst: Myst }[] = []): Backe
     setTimeout(() => listeners.forEach((l) => l(change)));
   };
   return {
-    createProject: async () => info(),
-    openProject: async () => info(),
-    openLastProject: async () => info(),
+    async createProject() {
+      const name = `Untitled ${++created}`;
+      return enter({ path: `memory/${name}.lv`, name, version: 0, docs: new Map() });
+    },
+    // There is no file dialog here: "open" goes to the most recent other project.
+    async openProject() {
+      const other = projects.find((p) => p !== current);
+      return other ? enter(other) : null;
+    },
+    openLastProject: async () => (current ? info() : null),
+    async openProjectAt(path) {
+      const found = projects.find((p) => p.path === path);
+      if (!found) throw new BackendError("STORE", `${path} does not exist`);
+      return enter(found);
+    },
+    closeProject: async () => leave(),
+    recentProjects: async () => projects.map(({ path, name }) => ({ path, name })),
+    confirm: async (question) => window.confirm(question),
     async createDocument(title) {
       const doc = id();
       docs.set(doc, { title, myst: { type: "root", children: [{ type: "paragraph", children: [] }] } });

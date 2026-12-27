@@ -57,6 +57,9 @@ pub enum Error {
     /// Writing an export failed.
     #[error("{0}: {1}")]
     Io(PathBuf, std::io::Error),
+    /// The system won't let the app use the project's file or its folder.
+    #[error("no access to {}. If macOS asked to let lv-notes use that folder, allow it in System Settings › Privacy & Security › Files & Folders, or choose another folder", .0.display())]
+    NoAccess(PathBuf),
     /// Something the app can't do (yet), like exporting to Notion.
     #[error("{0}")]
     Unsupported(&'static str),
@@ -71,6 +74,7 @@ impl Error {
             Error::Import(_) | Error::Materialize(_) | Error::BadTree(_) => "INVALID_DOCUMENT".into(),
             Error::StaleBase { .. } => "STALE_BASE".into(),
             Error::Io(..) => "IO".into(),
+            Error::NoAccess(_) => "NO_ACCESS".into(),
             Error::Unsupported(_) => "UNSUPPORTED".into(),
         }
     }
@@ -250,6 +254,14 @@ pub struct Change {
     pub documents: Vec<DocumentId>,
 }
 
+/// `e` as [`Error::NoAccess`] if SQLite couldn't open a file for it.
+fn no_access(path: &Path, e: Error) -> Error {
+    match &e {
+        Error::Store(store) if store.is_no_access() => Error::NoAccess(path.to_owned()),
+        _ => e,
+    }
+}
+
 pub struct Session {
     path: PathBuf,
     store: Store,
@@ -262,16 +274,27 @@ pub struct Session {
 
 impl Session {
     /// Creates a project file at `path`, owned by `me`.
+    ///
+    /// SQLite keeps files next to the project, so this can fail after the
+    /// project file is made, e.g. when macOS denies the app the folder. The
+    /// unfinished file is then removed, or it would block the next attempt.
     pub fn create(path: &Path, name: &str, me: &Identity) -> Result<Session> {
-        let store = Store::create(path, ProjectId::new(), name)?;
-        Session::start(path, store, me)
+        let created = Store::create(path, ProjectId::new(), name).map_err(Error::from).and_then(|store| Session::start(path, store, me));
+        created.map_err(|e| {
+            if matches!(e, Error::Store(StoreError::AlreadyExists(_))) {
+                return e;
+            }
+            let _ = std::fs::remove_file(path);
+            no_access(path, e)
+        })
     }
 
     /// Opens a project file, registering `me` as an owner if it does not
     /// know them yet (v1 is single-user; sharing will replace this).
     pub fn open(path: &Path, me: &Identity) -> Result<Session> {
-        let store = Store::open(path)?;
-        Session::start(path, store, me)
+        let opened = Store::open(path).map_err(Error::from).and_then(|store| Session::start(path, store, me));
+        // For a file that is gone, SQLite's own message is the right one.
+        opened.map_err(|e| if path.exists() { no_access(path, e) } else { e })
     }
 
     fn start(path: &Path, mut store: Store, me: &Identity) -> Result<Session> {
@@ -630,6 +653,24 @@ mod tests {
         assert_eq!(s.load_document(doc).unwrap().myst, loaded.myst);
         let info = s.info().unwrap();
         assert_eq!((info.name.as_str(), info.documents.len()), ("Thesis", 1));
+    }
+
+    #[test]
+    fn a_failed_create_leaves_nothing_behind() {
+        let (_dir, path, me) = project();
+        // SQLite can't write its side files, as when macOS denies the folder.
+        let blocker = path.with_extension("lv-journal");
+        std::fs::create_dir(&blocker).unwrap();
+        let err = Session::create(&path, "P", &me).err().unwrap();
+        assert_eq!(err.code(), "NO_ACCESS", "{err}");
+        assert!(!path.exists());
+        std::fs::remove_dir(&blocker).unwrap();
+        drop(Session::create(&path, "P", &me).unwrap());
+
+        // But a file that was there before is never touched.
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(Session::create(&path, "Q", &me).err().unwrap().code(), "STORE");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]

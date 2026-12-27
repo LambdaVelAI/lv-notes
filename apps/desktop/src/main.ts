@@ -4,7 +4,7 @@
 // native MyST with the version it was based on. The core works out the ops,
 // so this file never builds ops itself. One save is in flight at a time.
 
-import { type Backend, BackendError, type Backlink, type FolderFormat, type Located, type ProjectInfo, type RegistryEntry, connect } from "./backend";
+import { type Backend, BackendError, type Backlink, type FolderFormat, type Located, type ProjectInfo, type RecentProject, type RegistryEntry, connect } from "./backend";
 import { MystEditor } from "./editor/editor";
 import { isInternalTarget } from "./editor/links";
 import type { Myst } from "./editor/myst";
@@ -20,6 +20,10 @@ const $ = <T extends HTMLElement>(selector: string) => document.querySelector(se
 
 const ui = {
   welcome: $("#welcome"),
+  welcomeError: $("#welcome-error"),
+  recent: $("#recent"),
+  recentProjects: $<HTMLUListElement>("#recent-projects"),
+  projectMenu: $<HTMLButtonElement>("#project-menu"),
   workspace: $("#workspace"),
   projectName: $("#project-name"),
   documents: $<HTMLUListElement>("#documents"),
@@ -80,9 +84,135 @@ function showProject(info: ProjectInfo | null) {
   ui.workspace.hidden = !info;
   if (!info) return;
   ui.projectName.textContent = info.name;
-  ui.projectName.title = info.path;
+  ui.projectMenu.title = info.path;
   renderDocuments();
   void refreshVocabulary();
+}
+
+const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** Shows a project-level failure on whichever screen is up. */
+function projectError(text: string) {
+  ui.welcomeError.textContent = text;
+  ui.welcomeError.hidden = !text;
+  if (text) setStatus(text, "error");
+}
+
+/** Saves the title and text of the open note. False if that failed. */
+async function settle(): Promise<boolean> {
+  try {
+    await renameOpen();
+  } catch (e) {
+    setStatus(`Not saved: ${messageOf(e)}`, "error");
+    return false;
+  }
+  await flush();
+  return !open?.dirty;
+}
+
+/** Forgets everything on screen that belonged to the previous project. */
+function clearProject() {
+  clearTimeout(open?.timer);
+  clearTimeout(searchTimer);
+  searchRequest++;
+  open = null;
+  searching = false;
+  ui.search.value = "";
+  locations.clear();
+  bubble.hide();
+  picker.close();
+  showPane();
+  setStatus("");
+}
+
+/** Shows a project that was just opened, with its first note. */
+async function enterProject(info: ProjectInfo) {
+  clearProject();
+  projectError("");
+  showProject(info);
+  if (info.documents.length) await openDocument(info.documents[0].id);
+}
+
+let changingProject = false;
+/**
+ * Creates, opens or closes a project. The open one stays as it is when its
+ * unsaved edits can't be saved, when `task` fails, or when it is cancelled.
+ */
+async function changeProject(failed: string, task: () => Promise<void>) {
+  if (changingProject) return;
+  changingProject = true;
+  projectError("");
+  try {
+    // Leaving would lose the edits; settle() has said why they didn't save.
+    if (await settle()) await task();
+  } catch (e) {
+    projectError(`${failed}: ${messageOf(e)}`);
+  } finally {
+    changingProject = false;
+  }
+}
+
+/** Opens what `choose` returns; null means it was cancelled. */
+const switchTo = (failed: string, choose: () => Promise<ProjectInfo | null>) =>
+  changeProject(failed, async () => {
+    // Anything typed while the next project loads would be lost.
+    ui.workspace.inert = true;
+    const info = await choose().finally(() => (ui.workspace.inert = false));
+    if (info) await enterProject(info);
+  });
+
+const createProject = () => switchTo("Project not created", () => backend.createProject());
+const openProject = () => switchTo("Project not opened", () => backend.openProject());
+const openRecent = (path: string) => switchTo("Project not opened", () => backend.openProjectAt(path));
+
+async function closeProject() {
+  if (!project) return;
+  await changeProject("Project not closed", async () => {
+    await backend.closeProject();
+    clearProject();
+    showProject(null);
+    await renderRecent();
+  });
+}
+
+const recentProjects = () => backend.recentProjects().catch((e) => (console.error(e), [] as RecentProject[]));
+
+/** Lists recent projects on the welcome screen. */
+async function renderRecent() {
+  const recent = await recentProjects();
+  ui.recent.hidden = !recent.length;
+  ui.recentProjects.replaceChildren(
+    ...recent.map((r) => {
+      const li = document.createElement("li");
+      const button = document.createElement("button");
+      const name = document.createElement("span");
+      name.className = "name";
+      name.textContent = r.name;
+      const path = document.createElement("span");
+      path.className = "path";
+      path.textContent = path.title = r.path;
+      button.append(name, path);
+      button.onclick = () => void openRecent(r.path);
+      li.append(button);
+      return li;
+    }),
+  );
+}
+
+/** The menu under the project's name: other projects, new, open, close. */
+async function showProjectMenu() {
+  const recent = (await recentProjects()).filter((r) => r.path !== project?.path);
+  showMenu(
+    ui.projectMenu,
+    [
+      ...(recent.length ? ["Switch to", ...recent.map((r): MenuItem => [r.name, () => void openRecent(r.path), r.path]), null] : []),
+      ["New project…", () => void createProject()],
+      ["Open project…", () => void openProject()],
+      null,
+      ["Close project", () => void closeProject()],
+    ],
+    "below",
+  );
 }
 
 async function exportWith(task: () => Promise<{ path: string; files: number } | null>) {
@@ -95,17 +225,34 @@ async function exportWith(task: () => Promise<{ path: string; files: number } | 
   }
 }
 
-/** A small menu above `anchor`: each item is a label and what it does. */
-function showMenu(anchor: HTMLElement, items: [string, (() => void) | null][]) {
-  document.querySelector(".menu")?.remove();
+/** A label, what it does (null: disabled), and a tooltip. */
+type MenuItem = [label: string, action: (() => void) | null, title?: string];
+
+let closeMenu = () => {};
+/** A small menu at `anchor`. A plain string is a heading, null a separator. */
+function showMenu(anchor: HTMLElement, items: (MenuItem | string | null)[], side: "above" | "below" = "above") {
+  closeMenu();
   const menu = document.createElement("div");
   menu.className = "menu";
-  for (const [label, action] of items) {
+  for (const entry of items) {
+    if (entry === null) {
+      menu.append(document.createElement("hr"));
+      continue;
+    }
+    if (typeof entry === "string") {
+      const heading = document.createElement("div");
+      heading.className = "menu-heading";
+      heading.textContent = entry;
+      menu.append(heading);
+      continue;
+    }
+    const [label, action, title] = entry;
     const item = document.createElement("button");
     item.textContent = label;
+    if (title) item.title = title;
     item.disabled = !action;
     item.onclick = () => {
-      menu.remove();
+      closeMenu();
       action?.();
     };
     menu.append(item);
@@ -113,14 +260,22 @@ function showMenu(anchor: HTMLElement, items: [string, (() => void) | null][]) {
   document.body.append(menu);
   const at = anchor.getBoundingClientRect();
   menu.style.left = `${at.left}px`;
-  menu.style.bottom = `${window.innerHeight - at.top + 6}px`;
-  const close = (e: MouseEvent) => {
-    if (!menu.contains(e.target as Node)) {
-      menu.remove();
-      document.removeEventListener("mousedown", close, true);
-    }
+  if (side === "above") menu.style.bottom = `${window.innerHeight - at.top + 6}px`;
+  else menu.style.top = `${at.bottom + 4}px`;
+  const outside = (e: MouseEvent) => {
+    if (!menu.contains(e.target as Node)) closeMenu();
   };
-  setTimeout(() => document.addEventListener("mousedown", close, true));
+  const escape = (e: KeyboardEvent) => {
+    if (e.key === "Escape") closeMenu();
+  };
+  closeMenu = () => {
+    menu.remove();
+    document.removeEventListener("mousedown", outside, true);
+    document.removeEventListener("keydown", escape, true);
+    closeMenu = () => {};
+  };
+  document.addEventListener("mousedown", outside, true);
+  document.addEventListener("keydown", escape, true);
 }
 
 async function importFolder(format: FolderFormat) {
@@ -187,7 +342,7 @@ async function newDocument() {
 }
 
 async function deleteDocument(doc: string, title: string) {
-  if (!confirm(`Delete “${title || "Untitled"}”?`)) return;
+  if (!(await backend.confirm(`Delete “${title || "Untitled"}”?`))) return;
   if (open?.doc === doc) {
     await flush();
     open = null;
@@ -532,19 +687,14 @@ async function start() {
   });
   backend.beforeClose?.(flush);
 
-  $("#new-project").onclick = async () => showProject(await backend.createProject());
-  $("#open-project").onclick = async () => showProject(await backend.openProject());
-  $("#switch-project").onclick = async () => {
-    await flush();
-    const info = await backend.openProject();
-    if (info) {
-      open = null;
-      ui.search.value = "";
-      searching = false;
-      showPane();
-      showProject(info);
-    }
-  };
+  $("#new-project").onclick = () => void createProject();
+  $("#open-project").onclick = () => void openProject();
+  ui.projectMenu.onclick = () => void showProjectMenu();
+  backend.onMenu?.((command) => {
+    if (command === "new-project") void createProject();
+    else if (command === "open-project") void openProject();
+    else if (command === "close-project") void closeProject();
+  });
   $("#new-document").onclick = () => void newDocument();
   ui.importMenu.onclick = () =>
     showMenu(ui.importMenu, [
@@ -570,9 +720,11 @@ async function start() {
     }
   };
 
-  const info = await backend.openLastProject();
-  showProject(info);
-  if (info?.documents.length) await openDocument(info.documents[0].id);
+  await switchTo("Couldn't reopen the last project", () => backend.openLastProject());
+  if (!project) {
+    showProject(null);
+    await renderRecent();
+  }
 
   // Dev builds would offer the published release over the code being worked on.
   if (backend.checkForUpdate && !import.meta.env.DEV) {

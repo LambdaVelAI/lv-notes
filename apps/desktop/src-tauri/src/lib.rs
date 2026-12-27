@@ -15,6 +15,7 @@ use lv_core::ids::{DocumentId, Version};
 use lv_core::op::DocKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
 pub use session::{
@@ -25,15 +26,28 @@ pub use session::{
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Settings {
     identity: Identity,
+    /// The project to reopen at launch; none once it is closed.
     #[serde(default)]
     last_project: Option<PathBuf>,
+    /// Projects opened before, latest first.
+    #[serde(default)]
+    recent_projects: Vec<RecentProject>,
 }
+
+/// A project opened before, for the project menu and the welcome screen.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RecentProject {
+    path: PathBuf,
+    name: String,
+}
+
+const MAX_RECENT: usize = 10;
 
 impl Settings {
     fn load(path: &Path) -> Settings {
         std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_else(|| {
             let name = std::env::var("USER").unwrap_or_else(|_| "Me".into());
-            Settings { identity: Identity::new(name), last_project: None }
+            Settings { identity: Identity::new(name), last_project: None, recent_projects: Vec::new() }
         })
     }
 
@@ -52,9 +66,12 @@ struct App {
 }
 
 impl App {
-    fn remember(&self, path: &Path) {
+    fn remember(&self, info: &ProjectInfo) {
         let mut settings = self.settings.lock().expect("settings lock");
-        settings.last_project = Some(path.to_owned());
+        settings.last_project = Some(info.path.clone());
+        settings.recent_projects.retain(|r| r.path != info.path);
+        settings.recent_projects.insert(0, RecentProject { path: info.path.clone(), name: info.name.clone() });
+        settings.recent_projects.truncate(MAX_RECENT);
         settings.save(&self.settings_path);
     }
 
@@ -97,29 +114,49 @@ fn changed<R: Runtime>(app: &AppHandle<R>, change: &Change) {
 
 fn start(state: &App, session: Session) -> Reply<ProjectInfo> {
     let info = session.info().map_err(CommandError::from)?;
-    state.remember(session.path());
+    state.remember(&info);
     *state.session.lock().expect("session lock") = Some(session);
     Ok(info)
 }
 
-#[tauri::command]
+// Opening a project runs off the main thread (`async`): the first time one is
+// in Documents or Desktop, macOS asks for access and blocks until the answer,
+// which would freeze the window.
+#[tauri::command(async)]
 fn create_project(state: State<App>, path: PathBuf, name: String) -> Reply<ProjectInfo> {
     let session = Session::create(&path, &name, &state.identity())?;
     start(&state, session)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_project(state: State<App>, path: PathBuf) -> Reply<ProjectInfo> {
     let session = Session::open(&path, &state.identity())?;
     start(&state, session)
 }
 
-/// Reopens the last project, if there is one and it still opens.
+/// Reopens the project that was open when the app last quit, if any.
+#[tauri::command(async)]
+fn open_last_project(state: State<App>) -> Reply<Option<ProjectInfo>> {
+    let last = state.settings.lock().expect("settings lock").last_project.clone();
+    let Some(path) = last else { return Ok(None) };
+    let session = Session::open(&path, &state.identity())?;
+    start(&state, session).map(Some)
+}
+
+/// Closes the open project, so the next launch starts without one.
 #[tauri::command]
-fn open_last_project(state: State<App>) -> Option<ProjectInfo> {
-    let path = state.settings.lock().expect("settings lock").last_project.clone()?;
-    let session = Session::open(&path, &state.identity()).ok()?;
-    start(&state, session).ok()
+fn close_project(state: State<App>) {
+    *state.session.lock().expect("session lock") = None;
+    let mut settings = state.settings.lock().expect("settings lock");
+    settings.last_project = None;
+    settings.save(&state.settings_path);
+}
+
+/// Projects opened before whose files are still there, latest first.
+#[tauri::command]
+fn recent_projects(state: State<App>) -> Vec<RecentProject> {
+    let recent = state.settings.lock().expect("settings lock").recent_projects.clone();
+    recent.into_iter().filter(|r| r.path.exists()).collect()
 }
 
 #[tauri::command]
@@ -247,6 +284,8 @@ fn commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         create_project,
         open_project,
         open_last_project,
+        close_project,
+        recent_projects,
         project_info,
         create_document,
         load_document,
@@ -278,11 +317,31 @@ pub fn app_in<R: Runtime>(builder: tauri::Builder<R>, config_dir: &Path) -> taur
     commands(builder).manage(App::new(config_dir))
 }
 
+/// The platform's default menu with the project commands at the top of File.
+/// Choosing one emits `menu` with its ID; the UI does the work, because it
+/// has to save the open note first.
+fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+    let menu = Menu::default(app)?;
+    let new = MenuItem::with_id(app, "new-project", "New Project…", true, Some("CmdOrCtrl+Shift+N"))?;
+    let open = MenuItem::with_id(app, "open-project", "Open Project…", true, Some("CmdOrCtrl+O"))?;
+    let close = MenuItem::with_id(app, "close-project", "Close Project", true, Some("CmdOrCtrl+Shift+W"))?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    for item in menu.items()? {
+        if let Some(file) = item.as_submenu().filter(|s| s.text().is_ok_and(|t| t == "File")) {
+            file.insert_items(&[&new, &open, &close, &separator], 0)?;
+        }
+    }
+    Ok(menu)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // The updater reads `plugins.updater` from the bundled config, so it is
     // registered here rather than in `commands`, which tests build without it.
     let builder = tauri::Builder::default().plugin(tauri_plugin_updater::Builder::new().build()).plugin(tauri_plugin_process::init());
+    let builder = builder.menu(menu).on_menu_event(|app, event| {
+        let _ = app.emit("menu", event.id().as_ref());
+    });
     app(builder)
         .run(tauri::generate_context!())
         .expect("error while running lv-notes");
